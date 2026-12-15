@@ -1,0 +1,1 @@
+{"mode":"static","secret_prefix":"__PREFIX__/a-","units":{},"secrets":{"wallet":{"secret_id":"__PREFIX__/a-wallet","app":"wallet"},"web":{"secret_id":"__PREFIX__/a-web","app":"web"}}}

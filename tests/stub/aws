@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+"""Offline stand-in for the AWS CLI (tests/lp-deploy-selftest.sh). Never talks to AWS.
+
+Answers come from $AWS_STUB_DIR/<service>.<operation>.json: a JSON list of entries
+  {"match": {"--key-id": "alias/x", ...}, "out": <response object>}   or   {"match": {...}, "error": "Code: message"}
+The first entry whose "match" items all equal the call's arguments (values of a multi-value option are joined with
+one space) is used; "match": {} matches every call. --query is applied with jmespath and --output text / json is
+rendered like the CLI. A call without a matching entry fails with an error that is NOT a NotFound (the script under test
+must treat it as an error). Every call is appended to $AWS_STUB_DIR/calls.log.
+"""
+import json, os, sys
+
+import jmespath
+
+args = sys.argv[1:]
+d = os.environ.get("AWS_STUB_DIR", "")
+if args[:1] == ["--version"]:
+    print("aws-cli/2.99.0 Python/3 stub")
+    sys.exit(0)
+# global options before the service are not used by the scripts; drop --region / --cli-* style pairs anywhere
+svc, op = (args + ["", ""])[0:2]
+opts, k, i = {}, None, 2
+while i < len(args):
+    a = args[i]
+    if a.startswith("--"):
+        k = a
+        opts.setdefault(k, [])
+    elif k is not None:
+        opts[k].append(a)
+    i += 1
+flat = {k: " ".join(v) for k, v in opts.items()}
+with open(os.path.join(d, "calls.log"), "a") as f:
+    f.write(" ".join([svc, op] + [f"{k}={v}" for k, v in flat.items()]) + "\n")
+
+
+def fail(code, msg, rc=254):
+    sys.stderr.write(f"\nAn error occurred ({code}) when calling the {op} operation: {msg}\n")
+    sys.exit(rc)
+
+
+path = os.path.join(d, f"{svc}.{op}.json")
+entries = json.load(open(path)) if os.path.exists(path) else []
+hit = None
+for e in entries:
+    if all(flat.get(mk) == mv for mk, mv in e.get("match", {}).items()):
+        hit = e
+        break
+if hit is None:
+    fail("StubNoFixture", f"no fixture for: {svc} {op} {flat}", 255)
+if "error" in hit:
+    code, _, msg = hit["error"].partition(": ")
+    fail(code, msg or code)
+out = hit.get("out")
+if "--query" in flat:
+    out = jmespath.search(flat["--query"], out)
+fmt = flat.get("--output", "json")
+
+
+def scalar(v):
+    if v is None:
+        return "None"
+    if isinstance(v, bool):
+        return "True" if v else "False"
+    if isinstance(v, (dict, list)):
+        return json.dumps(v)
+    return str(v)
+
+
+if fmt == "json":
+    print(json.dumps(out, indent=4))
+elif fmt == "text":
+    if isinstance(out, list):
+        if all(not isinstance(x, (list, dict)) for x in out):
+            if out:
+                print("\t".join(scalar(x) for x in out))
+        else:
+            for x in out:
+                if isinstance(x, list):
+                    print("\t".join(scalar(y) for y in x))
+                elif isinstance(x, dict):
+                    print("\t".join(scalar(y) for y in x.values()))
+                else:
+                    print(scalar(x))
+    elif isinstance(out, dict):
+        print("\t".join(scalar(y) for y in out.values()))
+    else:
+        print(scalar(out))
+sys.exit(0)

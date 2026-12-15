@@ -1,0 +1,23 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+# __PREFIX__: ephemeral writable data disk (2nd EBS volume) on /var/lib/__PREFIX__: per-boot random-key dm-crypt plain + mkfs.xfs.
+# The root file system is read-only erofs + an in-memory overlay. keyd, __PREFIX__-launcher and the app units have
+# Requires= + After= on this unit: if it fails, none of them starts (fail closed). This unit must NOT name
+# app-*.service (it would keep stopped B transient app units loaded -> systemd-run cannot re-create them);
+# the ordering comes from the app units' own After= (A) / the launcher's After= (B).
+[Unit]
+Description=__PREFIX__ ephemeral data disk on /var/lib/__PREFIX__
+DefaultDependencies=no
+After=local-fs.target systemd-udev-settle.service
+Before=keyd.service __PREFIX__-launcher.service
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/__PREFIX__-data-disk
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

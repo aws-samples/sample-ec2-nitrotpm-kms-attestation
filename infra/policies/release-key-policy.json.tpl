@@ -1,0 +1,21 @@
+{"Version":"2012-10-17","Statement":[
+ {"Sid":"Admin","Effect":"Allow","Principal":{"AWS":"arn:aws:iam::__ACCOUNT__:root"},"Action":"kms:*","Resource":"*"},
+ {"Sid":"AllowEncryptByKeyAdmin","Effect":"Allow","Principal":{"AWS":"__OPERATOR_ARN__"},"Action":["kms:Encrypt","kms:DescribeKey"],"Resource":"*"},
+ {"Sid":"AllowAttestedDecryptByInstance","Effect":"Allow","Principal":{"AWS":__ROLE_ARN__},"Action":"kms:Decrypt","Resource":"*",
+  "Condition":{"StringEqualsIgnoreCase":{"kms:RecipientAttestation:NitroTPMPCR4":__PCR4_LIST__,"kms:RecipientAttestation:NitroTPMPCR12":__PCR12_LIST__,"kms:RecipientAttestation:NitroTPMPCR13":__PCR13_LIST__},
+               "StringEquals":{"aws:Ec2InstanceSourceVpc":"__VPC__"}}},
+ {"Sid":"DenyDecryptWithoutApprovedPCR4","Effect":"Deny","Principal":"*","Action":"kms:Decrypt","Resource":"*",
+  "Condition":{"StringNotEqualsIgnoreCase":{"kms:RecipientAttestation:NitroTPMPCR4":__PCR4_LIST__}}},
+ {"Sid":"DenyDecryptWithoutApprovedPCR12","Effect":"Deny","Principal":"*","Action":"kms:Decrypt","Resource":"*",
+  "Condition":{"StringNotEqualsIgnoreCase":{"kms:RecipientAttestation:NitroTPMPCR12":__PCR12_LIST__}}},
+ {"Sid":"DenyDecryptWithoutApprovedPCR13","Effect":"Deny","Principal":"*","Action":"kms:Decrypt","Resource":"*",
+  "Condition":{"StringNotEqualsIgnoreCase":{"kms:RecipientAttestation:NitroTPMPCR13":__PCR13_LIST__}}},
+ {"Sid":"DenyDecryptOutsideVpc","Effect":"Deny","Principal":"*","Action":"kms:Decrypt","Resource":"*",
+  "Condition":{"StringNotEquals":{"aws:Ec2InstanceSourceVpc":"__VPC__"}}},
+ {"Sid":"DenyDecryptWithoutAppContext","Effect":"Deny","Principal":"*","Action":"kms:Decrypt","Resource":"*",
+  "Condition":{"Null":{"kms:EncryptionContext:app":"true"}}},
+ {"Sid":"DenyReEncryptFrom","Effect":"Deny","Principal":"*","Action":"kms:ReEncryptFrom","Resource":"*"},
+ {"Sid":"DenyReEncryptTo","Effect":"Deny","Principal":"*","Action":"kms:ReEncryptTo","Resource":"*"},
+ {"Sid":"DenyDecryptExceptInstanceRole","Effect":"Deny","Principal":"*","Action":"kms:Decrypt","Resource":"*",
+  "Condition":{"ArnNotEquals":{"aws:PrincipalArn":__ROLE_ARN__}}}
+]}

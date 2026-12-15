@@ -1,0 +1,60 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+# __PREFIX__: keyd baked into the measured read-only root (code /opt/keyd, config /etc/keyd/config.json). Runs as root,
+# uses /dev/tpmrm0 directly and the instance role (IMDS, hop limit 1; only uid 0 may reach IMDS, __PREFIX__-imds-guard)
+# for Secrets Manager / KMS. Serves GET /v1/secrets/<name> on /run/keyd/sock/keyd.sock to app-<app>.service callers.
+# __REGION__ is filled in by infra/20-build.sh.
+[Unit]
+Description=__PREFIX__ keyd (attested KMS key release to app units)
+Requires=__PREFIX__-data-disk.service
+After=__PREFIX__-data-disk.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PYTHONPATH=/opt/keyd
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=AWS_REGION=__REGION__
+Environment=KEYD_CONFIG=/etc/keyd/config.json
+Environment=KEYD_SOCKET=/run/keyd/sock/keyd.sock
+Environment=KEYD_LOCK=/run/keyd/tpm.lock
+Environment=KEYD_SCRUB=/opt/keyd/tpm-scrub.sh
+# /run/keyd (socket dir sock/, tpm.lock, registry.json of scheme B) survives keyd restarts: app units of scheme B
+# bind-mount /run/keyd/sock (BindReadOnlyPaths), a new directory inode would leave them with a stale mount.
+# 0755 root: keyd's registry resolver requires the registry parent dir to be root-owned and not g/o-writable.
+RuntimeDirectory=keyd
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+# hardening. Runs as uid 0 but with NO capabilities:
+# /dev/tpmrm0 is root:tss 0660 (owner uid 0 -> no CAP_DAC_OVERRIDE needed),
+# /proc/<pid>/cgroup of other processes is world-readable (so no ProtectProc=/PrivatePIDs).
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/dev/shm
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+LockPersonality=yes
+DevicePolicy=closed
+DeviceAllow=/dev/tpmrm0 rw
+# boot race: network-online.target can be reached before ec2net has configured the primary interface, and boto3
+# never retries a failed IMDS credential lookup. Wait (max 60 s) until IMDSv2 returns the instance-role credentials
+# (only checked for AccessKeyId, nothing is printed), else fail (Restart=always retries). Runs in the same sandbox as
+# keyd (uid 0 -> allowed by the IMDS guard; AF_INET and @system-service cover curl). %% = literal % for systemd.
+ExecStartPre=/bin/sh -c 'M=http://169.254.169.254/latest; end=$$(( $$(date +%%s) + 60 )); while [ $$(date +%%s) -lt $$end ]; do t=$$(curl -sf -m 2 -X PUT -H "X-aws-ec2-metadata-token-ttl-seconds: 60" $$M/api/token) && r=$$(curl -sf -m 2 -H "X-aws-ec2-metadata-token: $$t" $$M/meta-data/iam/security-credentials/) && [ -n "$$r" ] && curl -sf -m 2 -H "X-aws-ec2-metadata-token: $$t" "$$M/meta-data/iam/security-credentials/$$r" | grep -q AccessKeyId && { echo "keyd: IMDS role credentials available ($$r)"; exit 0; }; sleep 1; done; echo "keyd: no IMDS role credentials after 60 s"; exit 1'
+ExecStart=/usr/bin/python3 -m keyd.server
+Restart=always
+RestartSec=5
+# keyd logs (JSON lines) to the journal only; the console gets __PREFIX__-evidence and the app demo lines
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

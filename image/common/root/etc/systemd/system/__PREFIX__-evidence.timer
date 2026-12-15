@@ -1,0 +1,18 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+# __PREFIX__: re-print the boot evidence (__PREFIX__-evidence.service) 3 min after each print has ended, so the console
+# buffer that get-console-output --latest returns (the last ~64 KB) always holds a recent complete
+# __PREFIXUC__-EVIDENCE block, whatever else wrote to the serial console (e.g. an app that logs to the console and
+# crash-loops). The first print of a boot is the boot-time start of the service (multi-user.target); OnBootSec is a
+# safety net in case that start did not happen. Re-prints count seq=2, 3, ... in the begin line.
+[Unit]
+Description=__PREFIX__ boot evidence re-print (every 3 min)
+
+[Timer]
+Unit=__PREFIX__-evidence.service
+OnBootSec=10min
+OnUnitInactiveSec=3min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

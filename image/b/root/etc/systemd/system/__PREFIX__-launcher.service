@@ -1,0 +1,26 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+# __PREFIX__ scheme B: launcher (root, oneshot). For each app in /etc/__PREFIX__/apps.json: fetch the signed release from S3,
+# verify it offline with /etc/__PREFIX__/cosign.pub (baked, measured), extract it to /var/lib/__PREFIX__/apps/<app>/<version>
+# (data disk), start the transient unit app-<app>.service and register it in /run/keyd/registry.json.
+# Re-deploy: systemctl restart __PREFIX__-launcher.
+[Unit]
+Description=__PREFIX__ launcher (signed app releases -> app-<app>.service)
+Requires=__PREFIX__-data-disk.service keyd.service __PREFIX__-imds-guard.service
+After=__PREFIX__-data-disk.service keyd.service __PREFIX__-imds-guard.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=PYTHONPATH=/opt/__PREFIX__-launcher
+Environment=EC2POC_LAUNCHER_CONFIG=/etc/__PREFIX__/apps.json
+Environment=PYTHONDONTWRITEBYTECODE=1
+# app units bind-mount /run/keyd/sock: wait (max 60 s) until keyd has created its socket, fail otherwise
+ExecStartPre=/bin/sh -c 'for i in $$(seq 1 60); do [ -S /run/keyd/sock/keyd.sock ] && exit 0; sleep 1; done; echo "keyd socket missing"; exit 1'
+ExecStart=/usr/bin/python3 -m ec2poc_launcher.main
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

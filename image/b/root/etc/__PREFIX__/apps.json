@@ -1,0 +1,1 @@
+{"bucket":"__BUCKET__","region":"__REGION__","apps":["wallet","web"],"console_apps":["wallet","web"],"pubkey":"/etc/__PREFIX__/cosign.pub","registry":"/run/keyd/registry.json","root":"/var/lib/__PREFIX__/apps","console":null}

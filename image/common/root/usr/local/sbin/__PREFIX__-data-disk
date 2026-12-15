@@ -1,0 +1,62 @@
+#!/bin/bash
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+# shellcheck disable=SC2034  # shell variables are used by sourced files, remote scripts and heredocs
+# __PREFIX__: EPHEMERAL data disk mounted on /var/lib/__PREFIX__ (writable app data; scheme B release extraction directory).
+# The data disk is outside the measured image, so it must not carry anything across boots: at EVERY boot it is opened
+# with dm-crypt (plain mode) under a FRESH RANDOM key read from /dev/urandom (never stored anywhere) and formatted.
+# Whatever was on the disk before (previous boot, or content pre-seeded by someone with access to the EBS volume) is
+# unreadable ciphertext; /var/lib/__PREFIX__ starts empty on every boot.
+# Disk selection does NOT rely on a label (labels are attacker-controlled): the data disk is the whole disk that
+#   - is TYPE=disk, has no partitions and no holders, is not read-only, is >= 10 GiB,
+#   - is not the parent of the root (dm-verity) device or of any partition.
+# Fail closed: any error -> exit 1 -> __PREFIX__-data-disk.service fails -> keyd, __PREFIX__-launcher and the app units
+# (Requires=) do not start.
+set -u
+MNT=/var/lib/__PREFIX__; NAME=__PREFIX__-data; MIN=$((10 * 1024 * 1024 * 1024))
+die() { echo "__PREFIX__-data-disk: FAIL: $*"; lsblk -o NAME,TYPE,SIZE,RO,FSTYPE,MOUNTPOINTS 2>&1; exit 1; }
+# disks that must never be used: parents of the dm-verity root's backing devices and of every partition
+rootdisks() {
+  local v s
+  v=$(basename "$(readlink -f /dev/mapper/verityroot 2>/dev/null)")
+  [ -n "$v" ] && [ -d "/sys/block/$v/slaves" ] || return 1
+  for s in /sys/block/"$v"/slaves/*; do lsblk -ndpo PKNAME "/dev/$(basename "$s")"; done
+  lsblk -nrpo PKNAME,TYPE | awk '$2=="part"{print $1}'
+}
+pick() {
+  local ex d b
+  ex=$(rootdisks | sort -u | grep .) || return 1
+  for d in $(lsblk -dnpo NAME,TYPE | awk '$2=="disk"{print $1}' | sort); do
+    b=$(basename "$d")
+    grep -qx "$d" <<< "$ex" && continue                                  # root disk (or a partitioned disk)
+    [ "$(lsblk -no NAME "$d" | wc -l)" -eq 1 ] || continue               # has partitions / children
+    [ -z "$(ls -A "/sys/block/$b/holders" 2>/dev/null)" ] || continue    # already in use
+    [ "$(cat "/sys/block/$b/ro" 2>/dev/null)" = 0 ] || continue          # read-only
+    [ "$(lsblk -bdno SIZE "$d")" -ge "$MIN" ] || continue                # too small
+    echo "$d"; return 0
+  done
+  return 1
+}
+DEV=""
+for i in $(seq 1 90); do DEV=$(pick) && break; DEV=""; sleep 1; done
+[ -n "$DEV" ] || die "no data disk found (whole disk, no partitions, rw, >= 10 GiB, not the root disk)"
+echo "__PREFIX__-data-disk: using $DEV ($(lsblk -bdno SIZE "$DEV") bytes), root disk(s): $(rootdisks | sort -u | tr '\n' ' ')"
+[ -e "/dev/mapper/$NAME" ] && die "/dev/mapper/$NAME already exists"
+mountpoint -q "$MNT" && die "$MNT is already a mount point"
+modprobe dm_crypt 2>/dev/null || true
+# fresh random 512-bit key (AES-XTS 2x256) from /dev/urandom; the key exists only in the kernel's dm table for this boot
+cryptsetup open --type plain --cipher aes-xts-plain64 --key-size 512 --key-file /dev/urandom "$DEV" "$NAME" \
+  || die "cryptsetup open $DEV"
+[ "$(dmsetup table "$NAME" | cut -d' ' -f3)" = crypt ] || die "dm table of $NAME is not crypt"
+mkfs.xfs -f -q "/dev/mapper/$NAME" || die "mkfs.xfs /dev/mapper/$NAME"
+mkdir -p "$MNT" && mount -o noatime,nodev,nosuid "/dev/mapper/$NAME" "$MNT" || die "mount $MNT"
+chown root:root "$MNT" && chmod 0755 "$MNT" || die "chmod $MNT"
+# evidence right after mount (console): mapping type (fields 1-3 only, the key is never printed), fs, mount
+echo "__PREFIX__-data-disk: dmsetup table $NAME: $(dmsetup table "$NAME" | cut -d' ' -f1-3)"
+[ "$(findmnt -no SOURCE "$MNT" | tail -1)" = "/dev/mapper/$NAME" ] || die "$MNT is not mounted from /dev/mapper/$NAME"
+CL=$(ls -A "$MNT") || die "ls $MNT"
+CE=$(printf '%s' "$CL" | grep -c .)
+echo "__PREFIX__-data-disk: entries in $MNT after mount: $CE"
+[ "$CE" = 0 ] || die "$MNT not empty after mkfs ($CE entries)"
+lsblk -f "$DEV"
+findmnt "$MNT"

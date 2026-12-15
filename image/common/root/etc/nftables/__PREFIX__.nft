@@ -1,0 +1,9 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+# __PREFIX__ IMDS guard: only uid 0 (keyd, launcher, system services) may reach the instance metadata service; app units
+# (DynamicUser) and any other non-root process get no instance-role credentials. Loaded by __PREFIX__-imds-guard.service.
+table inet __PREFIX__ {
+  chain out { type filter hook output priority 0; policy accept;
+    ip daddr 169.254.169.254 meta skuid != 0 counter drop
+  }
+}

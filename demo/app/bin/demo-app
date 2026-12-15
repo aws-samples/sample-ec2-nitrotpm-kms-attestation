@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+"""Demo app: ask keyd for one secret, print only its sha256 and length (never the plaintext), stay alive.
+
+Secret name: env SECRET, else env APP (scheme B: the launcher sets APP=<app>). On a non-200 answer the status and
+the reason are printed and the request is retried every 30 s. Python stdlib only."""
+import hashlib, http.client, json, os, socket, sys, time
+
+SOCKET = os.environ.get("KEYD_SOCKET", "/run/keyd/sock/keyd.sock")
+RETRY = 30
+VERSION = "1"
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path, timeout=60):
+        super().__init__("localhost", timeout=timeout)
+        self._path = path
+
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect(self._path)
+        self.sock = s
+
+
+def emit(rec):
+    print(json.dumps(rec), flush=True)
+
+
+def fetch(name):
+    c = UnixHTTPConnection(SOCKET)
+    try:
+        c.request("GET", f"/v1/secrets/{name}")
+        r = c.getresponse()
+        return r.status, r.read()
+    finally:
+        c.close()
+
+
+def main():
+    name = os.environ.get("SECRET") or os.environ.get("APP")
+    if not name:
+        emit({"event": "demo", "status": "error", "reason": "no-secret-name",
+              "detail": "neither SECRET nor APP is set"})
+        return 2
+    while True:
+        try:
+            status, body = fetch(name)
+        except OSError as e:
+            emit({"event": "demo", "secret": name, "version": VERSION, "status": "error",
+                  "reason": "socket", "detail": f"{type(e).__name__}: {e}"})
+            time.sleep(RETRY)
+            continue
+        if status == 200:
+            emit({"event": "demo", "secret": name, "version": VERSION, "status": status,
+                  "sha256": hashlib.sha256(body).hexdigest(), "len": len(body)})
+            del body
+            break
+        try:
+            err = json.loads(body)
+            reason, detail = err.get("reason"), err.get("detail")
+        except (ValueError, AttributeError):
+            reason, detail = "unparsable-error-body", f"{len(body)} bytes"
+        emit({"event": "demo", "secret": name, "version": VERSION, "status": status,
+              "reason": reason, "detail": detail})
+        time.sleep(RETRY)
+    while True:  # keep the unit active
+        time.sleep(3600)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

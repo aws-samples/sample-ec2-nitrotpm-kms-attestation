@@ -1,0 +1,104 @@
+THREAT MODEL: release secrets only to attested Amazon EC2 instances, least-privilege deployment (sample)
+
+Scope: this sample code (infra/, image/, keyd/, launcher/, ci/, lp/, tests/) and the way it is meant to be run. It is for
+non-production use and learning.
+Status: written by the authors for the security review; it is not a formal assessment.
+
+1. ASSETS
+  - The plaintext of the secrets that applications read (demo secrets in the sample).
+  - The release keys in AWS KMS (one per scheme) and, for scheme B, the signing key.
+  - The approved PCR4 list inside the release key policy (it decides what "approved" means).
+  - The images (AMIs) and the scheme B release packages (S3 objects releases/<app>/ and current.json).
+  - The policies <PREFIX>-ops* and <PREFIX>-boundary (they decide what the ops machine can do).
+
+2. WHO RUNS WHAT, WITH WHICH PRIVILEGES
+  - An administrator runs lp/admin/apply-policies.sh once, with administrator credentials. It creates the permissions
+    boundary <PREFIX>-boundary (attached to no role) and the ops policies <PREFIX>-ops, -ops-2, -ops-3, and attaches the
+    ops policies to an existing role of the ops machine.
+  - An operator runs lp/ scripts on the ops machine, which has only the ops role. The ops role cannot call kms:Decrypt or
+    secretsmanager:GetSecretValue, cannot start SSM sessions, cannot start an instance refresh, and can change only
+    resources that carry the tag Project=<PREFIX> in the configured Region. Roles that it creates must carry the
+    boundary. It is administrator of the release key policy (PutKeyPolicy), so it is a root of trust.
+  - Application owners run lp/biz/seal.sh and, in scheme B, lp/biz/release.sh on the ops machine.
+  - A build host (EC2) runs the image build and upload. It has no inbound access and a role limited by the boundary.
+  - Production instances run the image. Their role (limited by the boundary) may only call secretsmanager:GetSecretValue on
+    the secrets of its scheme and kms:Decrypt on its release key (scheme B also s3:GetObject on releases/*); the key policy
+    adds conditions (attestation, VPC, role, encryption context). With ENABLE_SSM=false (default) there is no SSM agent and
+    no login; with ENABLE_SSM=true (lab image) an SSM session is root on the instance.
+  - keyd runs as root inside the image with no Linux capabilities, NoNewPrivs and a seccomp filter, with access to
+    /dev/tpmrm0. Applications run as systemd DynamicUser services.
+
+3. INPUTS
+  - lp/lp.env (and config.env that lp generates): account, Region, VPC, subnets, scheme, ENABLE_SSM, APPS. The values are
+    also written into the policies, so the administrator and the operator must use the same file content.
+  - Secret plaintext typed on a terminal or given as a file to lp/biz/seal.sh (secret_prefix naming: the name maps to
+    <PREFIX>/<s>-<name>, bound to the application by the encryption context app=<app>).
+  - Application directories under lp/apps/<app>/ (scheme A) or given to lp/biz/release.sh (scheme B); objects in S3.
+  - At run time: HTTP requests on the keyd Unix socket from processes on the same instance.
+
+4. WHAT THE SAMPLE WRITES OR CHANGES
+  - AWS resources, all tagged Project=<PREFIX>: IAM roles and policies, security groups, a build host, KMS keys and key
+    policies, an S3 bucket (scheme B), secrets (ciphertext only), volumes, snapshots, AMIs, launch templates, Auto Scaling
+    groups. The ASG is pinned to a launch template version number.
+  - Local files: .state/ (resource ids, demo secret plaintext, public key), lp/out/ and tests/out/ (logs, no plaintext),
+    lp/policy/rendered/ (policies with real ids). All are in .gitignore.
+  - The tests extend PCR4 on a LAB instance, reboot it, and temporarily change objects in S3 (restored afterwards).
+  - lp/90-cleanup.sh and infra/99-cleanup.sh delete resources. They only touch resources with the sample tag and name
+    prefix. KMS keys are scheduled for deletion in 7 days.
+
+5. WHAT COULD GO WRONG (evidence in docs/test-results.md)
+  E1 Modified image (code, keyd, verification key): KMS refuses, because PCR4 is not on the approved list.
+  E2 PCR extended at run time: KMS refuses at once; a reboot restores the boot state.
+  E3 Other process on the same instance asks keyd for a secret: keyd refuses (caller must be app-<app>.service).
+  E4 One application asks for another application's secret: refused by keyd (scheme A) or by KMS through the
+     encryption context.
+  E5 Instance role credentials used directly against KMS: explicit Deny in the key policy (no attestation document).
+  E6 ReEncrypt used to move ciphertext to a key without the attestation condition: explicit Deny.
+  E7 Scheme B package unsigned, signed with another key, or changed: the launcher refuses to start it.
+  E8 Scheme B rollback to an older signed release: NOT prevented. current.json is not signed.
+  E9 Application reads the instance role credentials from IMDS: dropped by nftables for non-root (IPv4 only).
+  E10 Ops tries to give itself more permissions: roles need the boundary, the boundary cannot be changed or removed
+     (explicit Deny), and the ASG cannot use $Latest or an instance refresh (see lp/policy/README.md).
+  E11 A secret name used by two applications: the ciphertext is bound to the first application, the second gets kms-denied.
+
+  Trust assumptions that this sample cannot enforce:
+  - root on the instance equals the application (it can join the application's cgroup). An SSM session (ENABLE_SSM=true)
+    is root and is not visible in the PCRs. The production image has no login.
+  - The ops role can approve a new PCR4 (PutKeyPolicy) and so can approve a backdoored image; the administrators of the
+    account are a root of trust too. Separate duties and alert on PutKeyPolicy; restrict with an SCP.
+  - Scheme B: whoever can sign can start any package; whoever can write to S3 can roll back (E8).
+  - Whoever can call kms:Encrypt on the release key (the key policy also trusts the account root) can create ciphertext.
+  - Builds are not bit-for-bit reproducible: KMS approves the artifact of one build, not a commit.
+  - Within one boot, the data disk and the in-memory overlay are not measured.
+  - Some read-only List/Describe calls have no resource-level permissions and remain Resource: * (limited to the Region).
+
+6. OUT OF SCOPE
+  - Production hardening, high availability (the ASG has one instance, about 70 seconds without service at a release),
+    multi-Region or multi-account use, and SLAs.
+  - Persistent encrypted volumes, Secure Boot with your own keys (PCR7), bit-for-bit reproducible builds.
+  - .metal instance types (no NitroTPM) and instance types not listed in docs/environment.md.
+  - Protection of the secret after the application has received it (the application can leak it).
+  - Denial of service against keyd or KMS. Outbound proxies (not handled by the scripts).
+
+7. STATIC ANALYSIS NOTES (Bandit 1.8.6 and Semgrep 1.136.0 with the registry set p/default, run locally on the repository tree)
+  Run on the repository tree: no hard-coded credential, no private key, no AWS key pattern. The findings that are left, and why:
+  B103 (high), keyd/keyd/server.py: the socket /run/keyd/sock/keyd.sock is created with mode 0666. This is by design. Each application
+       runs as its own DynamicUser, so the socket cannot be limited to one uid. Access is decided by keyd, not by the file mode:
+       SO_PEERCRED gives the process id, /proc/<pid>/cgroup gives the systemd unit, and only app-<app>.service is accepted (unit
+       tests keyd/tests/test_identify.py; instance tests e2e case 2). Processes that can reach the socket but are not such a unit get 403.
+       The consequence is in section 5: a root process on the instance is not stopped by this check.
+       Semgrep reports the same line (insecure-file-permissions) and nothing else.
+  B108 (medium), keyd/keyd/attest.py and release.py: "/dev/shm" is the default for temporary files. It is a memory-backed directory,
+       chosen on purpose so that the temporary key and the envelope never reach the disk. The files are created with mkstemp or
+       NamedTemporaryFile (mode 0600) and removed after use.
+  B202 (medium), launcher/ec2poc_launcher/deploy.py: tarfile.extractall on the release package. The package is first checked against the
+       signed sha256, then every member is validated (no absolute or parent paths, no links that leave the release, no devices,
+       modes sanitised); the "data" extraction filter is applied where the Python version has it; links are checked again after
+       extraction (unit tests launcher/tests/test_deploy.py).
+  B404, B603, B607 (low): keyd and the launcher call openssl, nitro-tpm-attest, a scrub script, systemctl and systemd-run, always
+       with an argument list and no shell. Two launcher tests run cosign and ci/sign-release.sh on a throwaway key pair in a temporary
+       directory (a random passphrase per run). lp/admin/policy-selftest.py does not start a process: it calls iam:SimulateCustomPolicy
+       through boto3.
+  B101 (low): all in test code (assert statements).
+  Coverage: Semgrep parses shell only in part (it printed parse warnings for most of the .sh files), so for the bash scripts it says
+  little; shellcheck at warning level reports nothing, and git-secrets is clean.

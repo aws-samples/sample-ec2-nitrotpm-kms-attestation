@@ -1,11 +1,270 @@
-## My Project
+# Release secrets only to attested Amazon EC2 instances with NitroTPM and AWS KMS
 
-TODO: Fill this README out!
+This sample shows how to release a secret (a database password, a signing key, an API key) only to an Amazon EC2 instance that proves it booted from an approved image. The instance boots from an Attestable AMI. NitroTPM records the boot chain in PCR registers and produces a signed attestation document. AWS KMS decrypts the secret only if the PCR values in that document match what the key policy approves. A small service on the instance (`keyd`) hands each secret only to the application that owns it.
 
-Be sure to:
+It covers two ways of shipping application code:
 
-* Change the title in this README
-* Edit your repository description on GitHub
+| Scheme | Where the application code lives | What proves the code | New release |
+|---|---|---|---|
+| A (default) | Inside the Attestable AMI (read-only root), from `lp/apps/<app>/` | PCR4 covers the code | New AMI, then add the new PCR4 to the key policy |
+| B | Cosign-signed package in Amazon S3 | Signature and sha256 checked by a launcher inside the image; PCR4 covers the launcher and the verification public key | Sign a new package; PCR4 and the key policy do not change |
+
+Both schemes expose the same interface to the application: one HTTP GET on a local Unix socket. The application needs no TPM access, no IAM permission and no AWS SDK.
+
+The sample also shows a **least-privilege way to deploy it** (the `lp/` directory): an administrator attaches a set of restricted IAM policies and a permissions boundary to the role of one "ops machine" once, and the operator then deploys, releases and cleans up from that machine without administrator rights.
+
+A note on the word "release". It has two meanings in this sample. "Release a secret" (and the "release key", the KMS key that does it) means handing a secret to an instance that passed attestation. A "release" of an application (`lp/biz/release.sh`, `ci/sign-release.sh`, `releases/` in the S3 bucket, `infra/80-release-update.sh`) means a new version of the application code.
+
+## What is inside
+
+```
+START-HERE.md        who reads what
+config.env.example   settings for the low-level scripts in infra/ (account, Region, VPC, subnets, instance type)
+lp/                  least-privilege deployment: lp.env.example, 00-env-check.sh, 10-deploy.sh, 90-cleanup.sh,
+                     admin/ (apply-policies.sh, remove-policies.sh, policy-selftest.py), biz/ (seal.sh, release.sh, node-health.sh),
+                     apps/ (demo applications), policy/ (policy templates and their explanation), docs/ (outbound destinations)
+infra/               low-level scripts that create and remove the AWS resources (builder, KMS keys, IAM, S3, AMI, Auto Scaling group)
+image/               KIWI image description, systemd units, nftables IMDS guard, variant patches for tests
+keyd/                the secret-release service that runs inside the image (Python), with unit tests
+launcher/            scheme B launcher: verifies and starts signed application packages (Python), with unit tests
+ci/                  seal-secret.sh (encrypt a secret) and sign-release.sh (build and sign a scheme B package)
+demo/                demo application and client examples in curl, Python and Go
+tests/               end-to-end, tamper, instance-type and release-flow test scripts, and offline self-tests of the lp scripts
+docs/                design, threat model, environment, glossary, diagrams, test results, and guides for your application,
+                     node health checks, and security and hardening
+```
+
+## Safety: what the scripts do
+
+Read this before you run anything. The scripts create and delete real resources in your AWS account.
+
+- **They create**: IAM roles, instance profiles and inline policies (the lp flow also needs an administrator to create four managed policies); security groups; a build host (`c7i.2xlarge`); KMS keys (one release key per scheme, one signing key for scheme B); an S3 bucket (scheme B); Secrets Manager secrets (ciphertext only); EBS volumes, snapshots and AMIs; launch templates and Auto Scaling groups with EC2 instances. Every resource is tagged `Project=<PREFIX>` (the default `PREFIX` is `nitrotpmec2`).
+- **Permissions**: with the lp flow the operator needs only the restricted ops policies (see "Permissions" below), and an administrator runs `lp/admin/apply-policies.sh` once. The low-level scripts in `infra/` need broad permissions (IAM, KMS, EC2, S3, Secrets Manager, Auto Scaling, SSM). In both cases use a dedicated test account, not a shared or production account. The list is in [docs/environment.md](docs/environment.md).
+- **They write locally**: `.state/state.env` (resource ids), `.state/<scheme>-<name>.txt` (the plaintext of the demo secrets), `lp/policy/rendered/` (rendered policies with real ids), `lp/out/` and `tests/out/` (logs; the scripts print only sha256 and length of secrets, never the plaintext), and `config.env` (generated by the lp scripts). `.state/`, `config.env`, `lp/lp.env`, `lp/policy/rendered/`, `lp/out/` and `tests/out/` are in `.gitignore`.
+- **The tests change running instances**: the end-to-end tests extend PCR4 on the LAB instance and reboot it, write objects to the S3 bucket, and restore them afterwards. The tamper test launches a temporary instance from a modified image.
+- **Cleanup is destructive**: `lp/90-cleanup.sh --yes` (and `infra/99-cleanup.sh --yes`) deletes the secrets without recovery, empties and deletes the bucket, and removes AMIs and snapshots. KMS keys are scheduled for deletion in 7 days (an administrator can cancel). Anything encrypted under those keys becomes unreadable after that. The scripts only touch resources that carry the tag `Project=<PREFIX>` and a name starting with `<PREFIX>-`. Run `--dry-run` first.
+- **An SSM session is root.** With `ENABLE_SSM=true` the image has an SSM agent; an SSM session on it is root and is not visible in the PCRs. The default is `false` (no login of any kind).
+- **Costs**: the build host, the instances, snapshots and KMS keys are billed to your account until you clean up.
+
+## Requirements
+
+- A dedicated AWS account for non-production use, and a Region where NitroTPM and Attestable AMIs are available. This sample was run only in `ap-northeast-1`.
+- A VPC with private subnets that have a default route to a NAT gateway (the build host and the instances download packages). The build host subnet needs the route to the AL2023 package repositories.
+- An instance type that reports `NitroTpmSupport=supported`. `.metal` types do not support NitroTPM. Run on `m8a.large`; smoke-tested on `c8a.large` and `m8i.large`.
+- An **ops machine**: an Amazon Linux 2 instance (or any host) with an IAM role that can use the AWS service endpoints; the administrator attaches the ops policies to this role. Tools on it: AWS CLI **v2**, `jq`, `python3`, `openssl`, `curl`, and `cosign` 2.6.x for scheme B. For the unit tests also `pytest`; `lp/admin/policy-selftest.py` (an optional check of the rendered policies) also needs `boto3`.
+- An administrator with IAM and Access Analyzer permissions for the one-time policy step.
+- Permissions: see [docs/environment.md](docs/environment.md) and [lp/policy/README.md](lp/policy/README.md).
+
+## Usage
+
+The flow has three roles. The commands run from the repository root. The detailed guide, with expected output and timings, is [lp/README-lp.md](lp/README-lp.md).
+
+| Role | What they do |
+|---|---|
+| Operator | Fills in `lp/lp.env`, checks the environment, deploys, cleans up |
+| Administrator | Once: creates the permissions boundary and the ops policies and attaches them to the role of the ops machine |
+| Application owner | Seals secrets, puts the application in (scheme A) or releases it (scheme B), checks node health |
+
+### 1. Operator: fill in `lp/lp.env`
+
+```bash
+cp lp/lp.env.example lp/lp.env     # fill in ACCOUNT, VPC, SUBNETS, BUILDER_SUBNET; set SCHEME and ENABLE_SSM
+```
+
+`SCHEME=a` (default) bakes the application into the AMI, `SCHEME=b` delivers signed packages from your own S3 bucket (see "Scheme A or scheme B" below). Give a copy of this file to the administrator: the policies contain these values, so both must use the same file content.
+
+### 2. Administrator, once: least-privilege ops policy and permissions boundary
+
+```bash
+lp/admin/apply-policies.sh <ops-role-name> --render-only   # render and validate, IAM is not changed
+lp/admin/apply-policies.sh <ops-role-name>                 # create <PREFIX>-boundary, <PREFIX>-ops, -ops-2, -ops-3 and attach the ops policies
+```
+
+The boundary policy is attached to no role; it is only the permissions boundary of the roles that ops creates. To undo it, after the operator ran the cleanup: `lp/admin/remove-policies.sh <ops-role-name> --yes`. Re-run `apply-policies.sh` whenever `SCHEME`, the VPC, the subnets or the instance types in `lp.env` change.
+
+### 3. Operator, on the ops machine
+
+```bash
+export PATH=/usr/local/bin:$PATH     # AWS CLI v2 must come first
+lp/00-env-check.sh                   # read-only; expect "env-check: 0 failure(s), 0 warning(s)"
+lp/10-deploy.sh --dry-run            # plan: SKIP / CREATE / FIX / RESUME per step, changes nothing
+lp/10-deploy.sh                      # 15 steps; run it again to continue after a failure; about 22 minutes from zero
+```
+
+If a step fails, the script prints `stopped in step '<step>' ... resume: lp/10-deploy.sh --from <step>`.
+
+### Scheme A or scheme B
+
+| | Scheme A (`SCHEME=a`, default) | Scheme B (`SCHEME=b`) |
+|---|---|---|
+| Application code | In the AMI, from `lp/apps/<app>/` | Signed package in your S3 bucket |
+| Release | Change `lp/apps/<app>/`, run `lp/10-deploy.sh` again (rebuilds the AMI, rotates PCR4) | `lp/biz/release.sh` (no AMI rebuild, PCR4 unchanged) |
+| S3 permissions and bucket | None | Needed |
+| cosign | Not needed | 2.6.x on the ops machine |
+
+### 4. Seal secrets, put in your application
+
+```bash
+lp/biz/seal.sh --app trade-svc --secret datasource.credential      # typed twice, not echoed
+lp/biz/seal.sh --app trade-svc --secret redis.credential=./redis.txt
+```
+
+Seal **before** you deploy an application that reads a secret at start-up (for a deployment from zero run `lp/10-deploy.sh --only release-key` first). Secret names are global per scheme; use `<app>.<key>`. For the demo applications `wallet` and `web` the deployment seals the demo secrets itself.
+
+**Onboard your own application.** Scheme A: put it under `lp/apps/<app>/` (`app.env` with `EXEC=...`, and `files/`), add it to `APPS` in `lp/lp.env`, seal its secrets, run `lp/10-deploy.sh`. Scheme B: add it to `APPS` once and run `lp/10-deploy.sh` (one AMI rebuild), then release versions with `lp/biz/release.sh`. The application reads a secret with one HTTP GET on `/run/keyd/sock/keyd.sock`:
+
+```bash
+curl -s --unix-socket /run/keyd/sock/keyd.sock http://localhost/v1/secrets/datasource.credential
+```
+
+The caller must run in a systemd unit named `app-<app>.service`. Fetch the secret once at start-up and keep it in memory; one request takes about 0.6 seconds in our test. Client examples are in `demo/clients/`; the full guide, including the limits of the runtime environment, is [docs/onboarding-your-application.md](docs/onboarding-your-application.md).
+
+### 5. Release (scheme B) and rollback
+
+```bash
+lp/biz/release.sh --app trade-svc --version 1.0.0 --dir ./build/trade-svc --exec bin/trade-svc --check
+lp/biz/release.sh --app trade-svc --rollback 1.0.0 --check
+```
+
+With scheme A a release is a change under `lp/apps/<app>/` and a new run of `lp/10-deploy.sh`.
+
+### 6. Check node health
+
+```bash
+lp/biz/node-health.sh --console <instance-id>      # prod image: reads the serial console evidence on the ops machine
+```
+
+The last line must be `RESULT: OK`. On a lab instance (`ENABLE_SSM=true`) the same script can be run as root. See [docs/node-health-check.md](docs/node-health-check.md).
+
+### 7. Clean up
+
+```bash
+lp/90-cleanup.sh --dry-run
+lp/90-cleanup.sh --yes
+```
+
+The last line of a successful cleanup is `cleanup complete`. It does not delete the policies of the administrator (`lp/admin/remove-policies.sh` does).
+
+### Run the low-level scripts one by one
+
+If you want to see or change each step, or work without the ops-role model, the scripts in `infra/`, `ci/` and `tests/` can be run directly. They read `config.env` (copy `config.env.example`) and keep their state in `.state/state.env`; the lp scripts call exactly these scripts. They need broad permissions (see "Safety").
+
+```bash
+cp config.env.example config.env     # fill in ACCOUNT, REGION, VPC, SUBNETS, INSTANCE_TYPE
+bash infra/00-preflight.sh           # expect "preflight: 0 failure(s)"
+bash infra/10-builder.sh             # build host, SSM only, no inbound rules
+bash infra/40-iam.sh                 # instance roles (first pass)
+bash infra/50-kms.sh release a       # release key for scheme A (created so that nobody can decrypt)
+bash infra/40-iam.sh                 # instance roles (second pass, narrowed to the keys)
+openssl rand -hex 32 > .state/a-wallet.txt
+bash ci/seal-secret.sh a wallet wallet .state/a-wallet.txt   # encrypt, store the ciphertext in Secrets Manager
+bash infra/20-build.sh a prod        # KIWI build on the builder, prints the offline-computed PCR4
+bash infra/30-upload.sh a prod       # raw image -> snapshot -> AMI
+bash infra/70-release-key.sh a prod  # write the attested key policy (PCR4, PCR12 = 0, PCR13 = 0, VPC, role)
+bash infra/60-asg.sh a prod          # launch template and Auto Scaling group
+bash infra/99-cleanup.sh --dry-run
+```
+
+Scheme B adds `infra/50-kms.sh sign`, `infra/55-s3.sh`, `infra/50-kms.sh release b` and `ci/sign-release.sh`. The in-instance tests need a LAB image (same description plus an SSM agent); see `tests/e2e.sh` and the header of each script. The order of the steps is the table in [lp/README-lp.md](lp/README-lp.md), 2.5.
+
+## Permissions
+
+The idea: one ops role does the whole deployment, and it can do only what the deployment needs, only on resources of one prefix, and it cannot give itself more.
+
+**What the ops role can do** (managed policies `<PREFIX>-ops`, `<PREFIX>-ops-2`, `<PREFIX>-ops-3`):
+
+- Create and manage the resources of the sample: EC2 instances, security groups, launch templates, an Auto Scaling group, KMS keys and aliases, secrets, and (scheme B) an S3 bucket and its `releases/*`; send SSM commands to the build host.
+- Read what the scripts need, limited by resource name where AWS supports it (KMS keys of the prefix, our roles and policies, secrets `<PREFIX>/*`); the List / Describe calls that have no resource-level permissions are listed one by one and limited to the Region.
+
+**What it cannot do:** `kms:Decrypt` (only an attested instance can decrypt), `secretsmanager:GetSecretValue`, start an SSM session, create EBS volumes, snapshots or AMIs (only the build host can), start an instance refresh or change the desired capacity, change security group rules, or create IAM policies. `kms:Encrypt` and `kms:Sign` are not in its IAM policy; the key policy grants them directly to the role that created the key.
+
+**Tag conditions.** Everything carries `Project=<PREFIX>`. Creating a resource needs `aws:RequestTag/Project=<PREFIX>` and limits the tag keys; changing or deleting needs `aws:ResourceTag/Project=<PREFIX>` and `aws:RequestedRegion`; EC2 tags can be set only at creation; the tag actions of other services need the existing tag (if any) to equal `<PREFIX>`, so a foreign resource cannot be tagged into scope. `RunInstances` is also limited by instance type, subnet, AMI owner and IMDSv2.
+
+**Permissions boundary.** Ops creates IAM roles (the build host role and the instance roles), so it needs `iam:CreateRole` and `iam:PutRolePolicy`. To stop it from creating an administrator role for itself:
+
+- `iam:CreateRole` is allowed only for fixed names and only with `iam:PermissionsBoundary=<PREFIX>-boundary`; `iam:AttachRolePolicy` only for `AmazonSSMManagedInstanceCore`; `iam:PassRole` only for these roles and only to EC2.
+- Explicit Deny statements stop ops from changing the boundary policy and from removing or replacing the boundary of any role.
+- The boundary allows only what each of these roles needs, per role with `aws:PrincipalArn`: the build host role gets volume, snapshot and AMI actions on tagged resources and SSM; an instance role gets only `GetSecretValue` on its scheme's secrets, `kms:Decrypt` on its release key (the real conditions, PCR4/12/13, VPC and context, are in the key policy) and, in scheme B, `GetObject` on `releases/*`.
+
+**Auto Scaling.** The ASG can only be created or updated with a launch template **version number** (not `$Latest` / `$Default`), launch configurations are refused, and there is no `StartInstanceRefresh`. Otherwise ops could write a new launch template version with any instance profile and have the ASG start it with a service-linked role. The price is about 70 seconds without service at a release (one instance).
+
+**Per scheme.** The policies are rendered for `SCHEME`: a scheme A deployment has no S3 and no signing key permission at all.
+
+**What remains a trust assumption.** Ops can approve a new PCR4 (`PutKeyPolicy`), so it can approve a backdoored image; the account administrators are a root of trust too. Some read-only List / Describe calls stay `Resource: *`. Whoever can write the bucket can roll scheme B back to an older signed version. The full list is in [lp/policy/README.md](lp/policy/README.md), "Residual risks", and hardening advice is in [docs/security-and-hardening.md](docs/security-and-hardening.md).
+
+## Script options
+
+| Script | Arguments and environment variables |
+|---|---|
+| `lp/admin/apply-policies.sh <ops-role-name> [--render-only] [--managed\|--inline]` | `--inline` does not fit (IAM limit for inline policies); `LP_ENV=<file>` selects another `lp.env` |
+| `lp/admin/remove-policies.sh <ops-role-name> [--yes]` | Without `--yes` it only prints the plan |
+| `lp/00-env-check.sh` | `OPS_ROLE=<role-name>` checks the ops role of another machine |
+| `lp/10-deploy.sh [--dry-run] [--from <step>] [--only <step>]` | Steps: `sign-key bucket release-demo release-key builder build upload instance-role approve asg verify-pcr drop-old seal smoke stop-builder` |
+| `lp/biz/seal.sh --app <app> --secret <name>[=<file>]... [--reseal]` | Without `=<file>` the value is typed twice |
+| `lp/biz/release.sh --app <app> --version <v> --dir <dir> --exec <relpath> [--secret <name>[=<file>]]... [--reseal] [--rollout refresh\|restart\|none] [--check]` | `--rollback <v>` instead of `--version`, `--dir`, `--exec`; scheme B only |
+| `lp/biz/node-health.sh [--console <instance-id>] [expected-PCR4]` | On an instance as root, or with `--console` on the ops machine |
+| `lp/90-cleanup.sh --dry-run \| --yes` | `--yes` is irreversible |
+| `infra/20-build.sh <a\|b> <prod\|lab> [variant]` | `NO_WAIT=1` start only; `COLLECT_ONLY=1` collect the result of a running build; `VARIANT_PATCH=image/variants/<x>.sh` build a variant (used by the tamper and release tests) |
+| `infra/30-upload.sh <a\|b> <variant>` | `NO_WAIT=1`, `COLLECT_ONLY=1` as above |
+| `infra/50-kms.sh sign \| release <a\|b>` | Creates the signing key or a release key |
+| `infra/60-asg.sh <a\|b> <variant> [instance-type]` | `PROFILE=lab\|prod` overrides the role choice; `ASG_NAME=` overrides the ASG name |
+| `infra/70-release-key.sh <a\|b> [variant...]` | `EXTRA_PCR4="<pcr4> ..."` adds approved values (used for release overlap) |
+| `infra/80-release-update.sh a <new-variant> [phase...]` | Phases: `build upload approve refresh drop oldcheck`; `RU_TS=<id>` continues a run |
+| `ci/seal-secret.sh <a\|b> <name> <app> <file>` | `SEAL_KEY_ARN` overrides the key |
+| `ci/sign-release.sh <app> <version> <dir> <exec> [--key <ref>] [--no-upload <dir>]` | `--no-upload` writes the object layout locally |
+| `tests/e2e.sh <a\|b> [case...]` | `B_TRIGGER=restart\|reboot` how scheme B tests trigger a redeploy; `E2E_TS=<id>` merges runs |
+| `tests/tamper.sh <a\|b> [phase...]`, `tests/matrix.sh [<scheme>:<type>...]`, `tests/final-policy.sh [scheme...]`, `tests/reboot-keyd.sh <a\|b> [N]` | See the header of each script |
+| `tests/lp-lib-selftest.sh`, `tests/lp-deploy-selftest.sh`, `tests/lp-biz-selftest.sh`, `tests/lp-ship-selftest.sh` | Offline self-tests of the lp scripts; they never call AWS |
+| `infra/99-cleanup.sh --dry-run \| --yes` | `--yes` is irreversible |
+
+## How to read the results
+
+- **env-check**: one line per check (`[OK]`, `[WARN]`, `[FAIL]` with a fix hint), then `env-check: <n> failure(s), <m> warning(s)`. Deploy only with 0 failures.
+- **Deployment**: one line `<RESULT> <step> <message>` per step (`SKIP`, `FIX`, `CREATE`, `RESUME`, `DONE`), a summary with `deploy: <n> step(s) skipped, <m> step(s) did work`, and a line `own apps` with a WARN and a fix when one of your applications does not run (this does not fail the deployment). A second run should print `0 step(s) did work`.
+- **Release**: `<RESULT> <step> <message>` per step and a last line such as `release: trade-svc 1.0.1 is current; rollout refresh 141s ...; check passed`.
+- **Node health**: `[OK]` / `[WARN]` / `[FAIL]` lines and a last line `RESULT: OK` or `RESULT: FAIL`.
+- **Boot evidence** (serial console, `aws ec2 get-console-output --instance-id <id> --latest`, lines with `<PREFIX>-EVIDENCE` in capitals): the PCR values (PCR4 must equal the offline value printed by the build; PCR12 and PCR13 must be all zeros), mounts, the device-mapper table of the data disk, the state of the services, and per application the keyd results. It is printed at boot and every 3 minutes.
+- **End-to-end tests**: `CASE <id> PASS|FAIL` per case; the raw log is `tests/out/e2e-<scheme>-<timestamp>.txt` and the summary is `tests/out/e2e-<scheme>-summary.md`. The exit code is 1 if any case fails.
+- **A denied request** returns `403` from `keyd` with `reason` set to `unknown-caller`, `not-allowed` or `kms-denied`. For `kms-denied` the `detail` holds the KMS error name. A `500 internal` with `ResourceNotFoundException` means the secret is not sealed yet.
+
+## Output files
+
+| Path | Content |
+|---|---|
+| `.state/state.env` | Resource ids and PCR values recorded by the scripts (do not delete it: a resumed run depends on it) |
+| `.state/<scheme>-<name>.txt` | Plaintext of the demo secrets (delete after use; removed by cleanup) |
+| `.state/sealed-<s>.list` | Which application each secret sealed by `lp/biz/seal.sh` belongs to |
+| `.state/cosign.pub` | Public key of the scheme B signing key (baked into the scheme B image) |
+| `config.env` | Generated by the lp scripts from `lp/lp.env` |
+| `lp/policy/rendered/` | The rendered policies (they contain real ids) and the `validate-policy` results |
+| `lp/out/` | Logs of the lp scripts (`lp/out/deploy-<time>.log`, `lp/out/cleanup-<time>.log`) and the evidence of a deployment (`lp/out/run/`) |
+| `tests/out/` | Logs and summaries of the test scripts |
+
+## Measured results and limits
+
+Results come from a few runs in one account and one Region (`ap-northeast-1`, `m8a.large`, Amazon Linux 2023). Details are in [docs/test-results.md](docs/test-results.md); the design, trust assumptions and threat model are in [docs/design.md](docs/design.md) and [docs/threat-model.txt](docs/threat-model.txt).
+
+- Scheme A: 10 of 10 end-to-end cases passed. Scheme B: 15 of 15.
+- A modified image (one extra comment line in the application, or a different verification public key) is refused by KMS. This shows that an unapproved image is refused. It does not show that the one-line change alone changes PCR4, because builds are not bit-for-bit reproducible.
+- Fetching one secret took about 0.6 seconds (16 sequential requests: scheme A p50 591 ms and p95 677 ms, scheme B p50 578 ms and p95 661 ms; with 16 samples p95 is the maximum).
+- The lp flow: a deployment from zero took about 22 minutes for each scheme with 0 AccessDenied, a second run changed nothing, a scheme B release took about 2.5 minutes (rollback about 2.5 minutes), and the cleanup of each scheme took about 4 minutes.
+- Unit tests: `keyd` 74 passed, `launcher` 58 passed. The offline self-tests of the lp scripts pass (126, 113 and 18 cases and the library test).
+- The root user on the instance is equivalent to the application: it can place a process in the application's cgroup. The production image therefore has no SSH, no SSM agent and no cloud-init. With `ENABLE_SSM=true` an SSM session is root and is not visible in the PCRs.
+- The ops role is a root of trust: it can approve a new PCR4 with `PutKeyPolicy`.
+- With one instance in the Auto Scaling group, a release or an image change leaves about 70 seconds without an instance in service.
+- Scheme B does not prevent a rollback to an older signed release; `current.json` is not signed.
+- KMS approves the artifact of one build, not a commit. Keep the build summary and the raw image of every approved build.
+- The data disk and the in-memory overlay are not measured within one boot.
+- The IMDS guard covers IPv4 only. `.metal` instance types have no NitroTPM.
+- Not tested: Regions other than `ap-northeast-1`, an Auto Scaling group with more than one instance, an ops machine without any Internet access, and explicit HTTP proxies.
+
+## Third-party software
+
+The files listed in [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES) (the KIWI image description files) are derived from `amazonlinux/kiwi-image-descriptions-examples` (`al2023/attestable-image-example`), which is licensed under the Apache License 2.0. They keep that license. This repository does not contain other third-party code. When you run the scripts, they install or download third-party software that has its own licenses: Amazon Linux 2023 packages (on the build host and in the image, including KIWI, `veritysetup`, `erofs-utils`, `aws-nitro-tpm-tools`, Python and `boto3`), `cosign` (scheme B), and the AWS CLI. Check these licenses for your use.
+
+## Sample code notice
+
+This is sample code, for non-production usage and for learning. Review it, adapt it to your environment, and work with your security and legal teams to meet your organizational requirements before deploying it.
 
 ## Security
 
@@ -13,5 +272,6 @@ See [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications) for more inform
 
 ## License
 
-This library is licensed under the MIT-0 License. See the LICENSE file.
+This library is licensed under the MIT-0 License. See the [LICENSE](LICENSE) file.
 
+The KIWI image description files listed in [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES) are derived from an Apache-2.0 project and keep the Apache-2.0 license.
